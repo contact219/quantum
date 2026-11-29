@@ -44,6 +44,7 @@
  */
 import { neon } from '@neondatabase/serverless';
 import nodemailer from 'nodemailer';
+import pg from 'pg';
 import { checkLeadPath } from './ops/lead_path_check.mjs';
 
 const PRINT_ONLY = process.argv.includes('--print');
@@ -135,6 +136,29 @@ if (!zUser || !zPass) {
 // The site's event log is in-memory and resets on restart, so this can miss a
 // failure but will not invent one: it only fires when submissions were observed
 // AND nothing was stored. Deliberately fail-safe rather than fail-loud.
+//
+// "Stored" means the CRM, the primary lead store since 2026-08-13. Until 2026-11-29
+// this counted Neon, so it went blind whenever Neon was down, which is exactly when
+// it matters, and it measured the secondary copy rather than the one people work.
+// Only the two website forms are counted on both sides: lead_submit is also fired
+// by the notary practice exam (which stores no lead), and the CRM also holds leads
+// from the voice agent, drip pipeline and imports, which would mask a broken form.
+const FORM_EVENT_ELEMENTS = ['cta_button', 'contract_surety'];     // get-bond.tsx, contract-surety-apply.tsx
+const FORM_LEAD_SOURCES = ['get-bond form', 'contract-surety-intake'];
+async function crmFormLeads24h() {
+  if (!process.env.CRM_UNSUB_DB_URL) return null;
+  const client = new pg.Client({ connectionString: process.env.CRM_UNSUB_DB_URL, connectionTimeoutMillis: 5000 });
+  await client.connect();
+  try {
+    const r = await client.query(
+      `SELECT count(*)::int AS n FROM leads
+        WHERE created_at > now() - interval '24 hours' AND source = ANY($1)`,
+      [FORM_LEAD_SOURCES]);
+    return r.rows[0].n;
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
 try {
   const token = process.env.EVENTS_LOG_TOKEN;
   if (token) {
@@ -146,12 +170,18 @@ try {
     if (res.ok) {
       const { events = [] } = await res.json();
       const since = Date.now() - 24 * 3600 * 1000;
-      const submits = events.filter(e => e.event_type === 'lead_submit' && Date.parse(e.time) > since).length;
-      if (submits > 0 && leads24 === 0) {
-        fail(`RECONCILIATION FAILED — ${submits} form submissions recorded in 24h but ZERO ` +
-             `leads stored. This is the exact signature of the July 30 outage.`);
-      } else if (submits > 0) {
-        ok(`reconciliation OK — ${submits} submissions, ${leads24} stored`);
+      const submits = events.filter(e => e.event_type === 'lead_submit'
+        && FORM_EVENT_ELEMENTS.includes(e.element) && Date.parse(e.time) > since).length;
+      if (submits > 0) {
+        const stored = await crmFormLeads24h();
+        if (stored === null) {
+          notes.push('reconciliation check skipped (CRM_UNSUB_DB_URL not set)');
+        } else if (stored === 0) {
+          fail(`RECONCILIATION FAILED — ${submits} form submissions recorded in 24h but ZERO ` +
+               `form leads in the CRM. This is the exact signature of the July 30 outage.`);
+        } else {
+          ok(`reconciliation OK — ${submits} form submissions, ${stored} form leads in the CRM`);
+        }
       }
     }
   }

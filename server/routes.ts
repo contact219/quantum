@@ -151,6 +151,47 @@ function recordWrite(target: "crm" | "neon" | "neonQuotes", ok: boolean): void {
   else    { s.lastFailAt = new Date().toISOString(); s.failuresSinceLastOk++; }
 }
 
+/**
+ * Push a notification to the owner's phone via ntfy.
+ *
+ * The topic comes from NTFY_TOPIC and is never hardcoded: an ntfy.sh topic is readable
+ * by anyone who knows its name, and lead alerts carry name, email and phone. Until
+ * 2026-11-29 the topic was written into this public repo, so anyone could subscribe
+ * to every lead. Unset topic = no push (logged), never a fallback to a known name.
+ * Returns false on any failure, including non-2xx responses, which fetch does not throw.
+ *
+ * Title, priority and tags go in the query string, not headers: HTTP headers must be
+ * Latin-1, and fetch throws on titles like "Bond type not yet identified — needs agent
+ * triage", so those pushes were never sent.
+ */
+async function sendNtfy(
+  title: string, body: string,
+  opts: { priority?: string; tags?: string } = {},
+): Promise<boolean> {
+  const topic = process.env.NTFY_TOPIC;
+  if (!topic) {
+    console.error(`[ntfy] NTFY_TOPIC not set — push not sent: ${title}`);
+    return false;
+  }
+  const params = new URLSearchParams({ title });
+  if (opts.priority) params.set("priority", opts.priority);
+  if (opts.tags) params.set("tags", opts.tags);
+  try {
+    const r = await fetch(`https://ntfy.sh/${encodeURIComponent(topic)}?${params}`, {
+      method: "POST",
+      body,
+    });
+    if (!r.ok) {
+      console.error(`[ntfy] push rejected: HTTP ${r.status} — ${title}`);
+      return false;
+    }
+    return true;
+  } catch (e: any) {
+    console.error(`[ntfy] push failed: ${e.message} — ${title}`);
+    return false;
+  }
+}
+
 async function saveLeadToCrm(lead: {
   name: string; email: string; phone: string;
   bondType: string; source: string; notes?: string | null;
@@ -555,15 +596,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }).catch((e: any) => console.error("Instant lead email error:", e.message));
       }
       // Instant push notification â€” awaited so autoscale doesn't drop it
-      await fetch("https://ntfy.sh/qs-leads-4a8f2b19c7", {
-        method: "POST",
-        body: `${name} | ${email} | ${phone} | ${bondLabel} | ${new Date().toLocaleString("en-US",{timeZone:"America/Chicago"})} CDT`,
-        headers: {
-          "Title": `New Lead: ${bondLabel}`,
-          "Priority": "urgent",
-          "Tags": "money_with_wings",
-        },
-      }).catch((e: any) => console.error("ntfy error:", e.message));
+      await sendNtfy(
+        `New Lead: ${bondLabel}`,
+        `${name} | ${email} | ${phone} | ${bondLabel} | ${new Date().toLocaleString("en-US",{timeZone:"America/Chicago"})} CDT`,
+        { priority: "urgent", tags: "money_with_wings" },
+      );
       res.json({ ok: true });
     } catch (err: any) {
       console.error("Lead capture error:", err.message);
@@ -1133,18 +1170,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
     res.json({ count: siteEvents.length, events });
   });
 
-  app.get("/api/debug-ntfy", async (req, res) => {
-    try {
-      const r = await fetch("https://ntfy.sh/qs-leads-4a8f2b19c7", {
-        method: "POST",
-        body: "Debug test from production server",
-        headers: { "Title": "Debug Test", "Priority": "3" },
-      });
-      const body = await r.text();
-      res.json({ ok: true, status: r.status, response: body });
-    } catch (e: any) {
-      res.json({ ok: false, error: e.message });
-    }
+  // Admin-only since 2026-11-29: it was public, so anyone could push to the owner's phone.
+  app.get("/api/debug-ntfy", isAdmin, async (_req, res) => {
+    const ok = await sendNtfy("Debug Test", "Debug test from production server", { priority: "3" });
+    res.json({ ok, topicConfigured: !!process.env.NTFY_TOPIC });
   });
 
   // Company settings endpoints

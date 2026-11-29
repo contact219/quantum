@@ -319,6 +319,7 @@ Monorepo with three top-level directories:
 | `OPENAI_API_KEY` | GPT-5 for AI bond finder |
 | `SENDGRID_API_KEY` | Transactional email |
 | `SESSION_SECRET` | Express session signing |
+| `NTFY_TOPIC` | ntfy.sh topic for lead alerts and health-check pushes. Secret: anyone who knows it can read every lead's name/email/phone. Long random value, `.env` only, never in the repo. Unset = no pushes. |
 | `REPLIT_*` | Replit Auth OIDC (set automatically on Replit) |
 
 ## Key Design Decisions

@@ -47,7 +47,10 @@ import nodemailer from 'nodemailer';
 import { checkLeadPath } from './ops/lead_path_check.mjs';
 
 const PRINT_ONLY = process.argv.includes('--print');
-const NTFY_TOPIC = process.env.NTFY_TOPIC || 'qs-leads-4a8f2b19c7';
+// From .env only. An ntfy.sh topic is readable by anyone who knows its name, and the
+// site pushes every lead's name, email and phone to the same topic, so the name must
+// never appear in this public repo. Unset = no push; email then carries the alert.
+const NTFY_TOPIC = process.env.NTFY_TOPIC;
 
 // Below this, a week of silence on the inbound form is itself the signal. The
 // get-bond form has historically produced roughly 14 leads a week; zero across
@@ -180,24 +183,41 @@ if (healthy && !process.argv.includes('--heartbeat')) {
   process.exit(0);
 }
 
-// ntfy first — it does not depend on anything this script monitors.
-try {
-  await fetch(`https://ntfy.sh/${NTFY_TOPIC}`, {
-    method: 'POST',
-    headers: {
-      Title: title,
-      Priority: healthy ? '1' : '5',
-      Tags: healthy ? 'white_check_mark' : 'rotating_light',
-    },
-    body,
-  });
-  console.log('[notified] ntfy');
-} catch (e) {
-  console.error('[notify] ntfy failed:', e.message);
+// ntfy first — it does not depend on anything this script monitors. A 429 or 5xx
+// resolves rather than throws, so the status has to be checked: until 2026-11-29 a
+// rejected push still logged "[notified] ntfy" and the alert was silently lost.
+let ntfyOk = false;
+if (!NTFY_TOPIC) {
+  console.error('[notify] ntfy skipped: NTFY_TOPIC not set');
+} else {
+  try {
+    // Title/priority/tags in the query string, not headers: headers must be Latin-1,
+    // and "SITE PROBLEM — 1 failing" made fetch throw, so until 2026-11-29 every
+    // problem alert failed to push and only the email copy went out.
+    const params = new URLSearchParams({
+      title,
+      priority: healthy ? '1' : '5',
+      tags: healthy ? 'white_check_mark' : 'rotating_light',
+    });
+    const res = await fetch(`https://ntfy.sh/${encodeURIComponent(NTFY_TOPIC)}?${params}`, {
+      method: 'POST',
+      body,
+    });
+    if (res.ok) {
+      ntfyOk = true;
+      console.log('[notified] ntfy');
+    } else {
+      console.error(`[notify] ntfy rejected: HTTP ${res.status}`);
+    }
+  } catch (e) {
+    console.error('[notify] ntfy failed:', e.message);
+  }
 }
 
 // Email second, and only if email itself is healthy — otherwise it is pointless.
-if (mailOk && !healthy) {
+// Problems always go by email too. A healthy heartbeat goes by email only when the
+// ntfy push failed, so a dead push channel still leaves a daily sign of life.
+if (mailOk && (!healthy || !ntfyOk)) {
   try {
     await nodemailer.createTransport({
       host: 'smtp.zoho.com', port: 465, secure: true,

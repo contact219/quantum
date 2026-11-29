@@ -16,10 +16,24 @@
 //   if (lp.failing) failures.push(lp.message);   // whatever the script calls its list
 //   else checks.push(lp.message);
 
-// The site listens on PORT from its .env (3000 in production). Override the whole URL
-// with LEAD_HEALTH_URL if needed.
+import { readFileSync } from "node:fs";
+
+// Find the port the app listens on the same way the app does (server/app.ts):
+// PORT, else 5000. Production sets PORT=3000 in the site's .env, which pm2 loads
+// for the app; the health-check cron also sources it, but read it here too so a
+// caller that didn't still probes the right port. LEAD_HEALTH_URL overrides it all.
+function sitePort() {
+  if (process.env.PORT) return process.env.PORT;
+  try {
+    const env = readFileSync(new globalThis.URL("../.env", import.meta.url), "utf8");
+    const m = env.match(/^\s*PORT\s*=\s*['"]?(\d+)['"]?\s*$/m);
+    if (m) return m[1];
+  } catch { /* no .env next to the site: fall through */ }
+  return "5000";
+}
+
 const URL = process.env.LEAD_HEALTH_URL
-  || `http://127.0.0.1:${process.env.PORT || 3000}/api/health/leads`;
+  || `http://127.0.0.1:${sitePort()}/api/health/leads`;
 
 export async function checkLeadPath({ neonError = null } = {}) {
   let body = null;

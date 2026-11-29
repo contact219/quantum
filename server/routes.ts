@@ -131,6 +131,22 @@ function getCrmUnsubPool(): PgPool | null {
  * their part and still needs the checkout link; losing the lead is our problem, not
  * theirs. The failure is logged loudly and health-check.mjs alarms on it hourly.
  */
+/**
+ * Outcome of the most recent lead writes, kept in memory so /api/health/leads can
+ * report whether leads are actually landing. Counters and timestamps only — never
+ * names, emails or error text, because that endpoint is public.
+ */
+type WriteOutcome = { lastOkAt: string | null; lastFailAt: string | null; failuresSinceLastOk: number };
+const leadWriteStatus: { crm: WriteOutcome; neon: WriteOutcome } = {
+  crm:  { lastOkAt: null, lastFailAt: null, failuresSinceLastOk: 0 },
+  neon: { lastOkAt: null, lastFailAt: null, failuresSinceLastOk: 0 },
+};
+function recordWrite(target: "crm" | "neon", ok: boolean): void {
+  const s = leadWriteStatus[target];
+  if (ok) { s.lastOkAt = new Date().toISOString(); s.failuresSinceLastOk = 0; }
+  else    { s.lastFailAt = new Date().toISOString(); s.failuresSinceLastOk++; }
+}
+
 async function saveLeadToCrm(lead: {
   name: string; email: string; phone: string;
   bondType: string; source: string; notes?: string | null;
@@ -138,6 +154,7 @@ async function saveLeadToCrm(lead: {
   const pool = getCrmUnsubPool();
   if (!pool) {
     console.error("[lead->CRM] CRM_UNSUB_DB_URL not configured — lead NOT written to CRM:", lead.email);
+    recordWrite("crm", false);
     return { ok: false };
   }
   try {
@@ -147,9 +164,11 @@ async function saveLeadToCrm(lead: {
       [lead.name, lead.email, lead.phone, lead.bondType, lead.source, lead.notes ?? null]
     );
     console.log(`[lead->CRM] stored ${lead.email} (${lead.bondType}, ${lead.source})`);
+    recordWrite("crm", true);
     return { ok: true };
   } catch (e: any) {
     console.error(`[lead->CRM] WRITE FAILED for ${lead.email}: ${e.message}`);
+    recordWrite("crm", false);
     return { ok: false };
   }
 }
@@ -468,8 +487,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // it must never delay or fail the customer's request. When it succeeds we register
       // its id so the hourly Neon→CRM sync doesn't insert this person a second time.
       storage.createLead({ ...leadRecord, status: "new" })
-        .then((saved: any) => { if (crmWrite.ok && saved?.id) return markNeonLeadSynced(saved.id); })
-        .catch((e: any) => console.error("Lead DB save error (secondary):", e.message));
+        .then((saved: any) => { recordWrite("neon", true); if (crmWrite.ok && saved?.id) return markNeonLeadSynced(saved.id); })
+        .catch((e: any) => { recordWrite("neon", false); console.error("Lead DB save error (secondary):", e.message); });
       // Trigger outbound AI sales call — daily cap, business hours, and dedup enforced by the voice-agent service.
       // Notary was excluded until 2026-08-24 on a "thin $50 commission" rationale, but the real
       // median premium is ~$107/4yr AND notary is the only product line that has ever sold — a
@@ -550,12 +569,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Quote submission endpoint - OPEN (auth optional; associates with account if logged in)
   app.post("/api/quotes", async (req: any, res) => {
+    const userId = req.isAuthenticated?.() ? (req.user?.claims?.sub ?? null) : null;
+
+    // Validation is its own step so a database failure is no longer reported to the
+    // customer as "Invalid quote data" (that is what happened during the Neon outages:
+    // every quote got a 400 and was lost, with no admin email either).
+    const parsed = quoteFormSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ success: false, error: "Invalid quote data" });
+    }
+    const validatedData = parsed.data;
+
+    // PRIMARY: the app's quotes table on Neon.
+    let quote: any = null;
     try {
-      const userId = req.isAuthenticated?.() ? (req.user?.claims?.sub ?? null) : null;
-
-      const validatedData = quoteFormSchema.parse(req.body);
-
-      const quote = await storage.createQuote({
+      quote = await storage.createQuote({
         userId,
         bondType: validatedData.bondType,
         contractValue: validatedData.contractValue,
@@ -570,40 +598,80 @@ export async function registerRoutes(app: Express): Promise<Server> {
         annualRevenue: validatedData.annualRevenue,
         creditScore: validatedData.creditScore,
       });
-
-      // Notify administrator of new bond request submission
-      sendBondRequestNotification({
-        applicantName: validatedData.contactName,
-        companyName: validatedData.businessName,
-        bondType: validatedData.bondType,
-        contractValue: validatedData.contractValue,
-        contactEmail: validatedData.contactEmail,
-        quoteId: quote.id,
-      }).catch((err) => console.error("[Email] Bond request notification failed:", err));
-
-      if (validatedData.contactEmail) {
-        sendQuoteSubmissionConfirmationEmail({
-          to: validatedData.contactEmail,
-          contactName: validatedData.contactName,
-          bondType: validatedData.bondType,
-          quoteId: quote.id,
-        }).catch((err) => console.error("[Email] Quote confirmation email failed:", err));
-      }
-      
-      res.json({
-        success: true,
-        quote,
-        suggestedPremiumRange: "1.5% - 2.5%",
-        riskNotes: "Based on provided information, this appears to be a standard risk profile.",
-        nextSteps: [
-          "We'll review your application within 24 hours",
-          "You may be contacted for additional documentation",
-          "Once approved, your bond will be issued digitally"
-        ]
-      });
-    } catch (error) {
-      res.status(400).json({ success: false, error: "Invalid quote data" });
+      recordWrite("neon", true);
+    } catch (e: any) {
+      recordWrite("neon", false);
+      console.error(`[quote] Neon write FAILED for ${validatedData.contactEmail}: ${e.message} — falling back to CRM`);
     }
+
+    // FALLBACK: when Neon is down (quota exceeded, endpoint disabled), keep the request
+    // as a CRM lead so someone still works it. The reference goes into the CRM notes
+    // and the emails so the customer and the lead can be matched up later.
+    if (!quote) {
+      const reference = `QS-${Date.now().toString(36).toUpperCase()}`;
+      const notes = [
+        `Quote request ${reference} (saved to CRM because the site database was unavailable).`,
+        `Business: ${validatedData.businessName}`,
+        validatedData.contractValue ? `Contract value: ${validatedData.contractValue}` : null,
+        validatedData.projectName ? `Project: ${validatedData.projectName}` : null,
+        validatedData.projectState ? `Project state: ${validatedData.projectState}` : null,
+        validatedData.businessType ? `Business type: ${validatedData.businessType}` : null,
+        validatedData.yearsInBusiness != null ? `Years in business: ${validatedData.yearsInBusiness}` : null,
+        validatedData.annualRevenue ? `Annual revenue: ${validatedData.annualRevenue}` : null,
+        validatedData.creditScore ? `Credit score: ${validatedData.creditScore}` : null,
+      ].filter(Boolean).join("\n");
+      const crmWrite = await saveLeadToCrm({
+        name: validatedData.contactName,
+        email: validatedData.contactEmail,
+        phone: validatedData.contactPhone || "",
+        bondType: validatedData.bondType,
+        source: "quote form",
+        notes,
+      });
+      if (crmWrite.ok) {
+        quote = { id: reference, quoteNumber: reference };
+      }
+    }
+
+    // Notify administrator of new bond request submission. Sent even when both writes
+    // failed: in that case this email is the only record of the request.
+    sendBondRequestNotification({
+      applicantName: validatedData.contactName,
+      companyName: validatedData.businessName,
+      bondType: validatedData.bondType,
+      contractValue: validatedData.contractValue,
+      contactEmail: validatedData.contactEmail,
+      quoteId: quote?.id ?? "NOT SAVED — site database and CRM both unavailable",
+    }).catch((err) => console.error("[Email] Bond request notification failed:", err));
+
+    if (!quote) {
+      // Neither database took it. Tell the customer instead of pretending it worked.
+      return res.status(503).json({
+        success: false,
+        error: "We couldn't save your request right now. Please try again in a few minutes or call (214) 666-8718.",
+      });
+    }
+
+    if (validatedData.contactEmail) {
+      sendQuoteSubmissionConfirmationEmail({
+        to: validatedData.contactEmail,
+        contactName: validatedData.contactName,
+        bondType: validatedData.bondType,
+        quoteId: quote.quoteNumber || quote.id,
+      }).catch((err) => console.error("[Email] Quote confirmation email failed:", err));
+    }
+
+    res.json({
+      success: true,
+      quote,
+      suggestedPremiumRange: "1.5% - 2.5%",
+      riskNotes: "Based on provided information, this appears to be a standard risk profile.",
+      nextSteps: [
+        "We'll review your application within 24 hours",
+        "You may be contacted for additional documentation",
+        "Once approved, your bond will be issued digitally"
+      ]
+    });
   });
 
   // Get all quotes (admin only) - PROTECTED
@@ -893,6 +961,33 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Health check
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok", timestamp: new Date().toISOString(), build: "deploy-v5" });
+  });
+
+  // Lead-path health, for health-check.mjs. Answers the question the alert email has to
+  // get right: are leads being KEPT? The CRM is the primary lead store, so a Neon outage
+  // alone is degraded (quotes fall back to the CRM, admin pages and logins fail) but not
+  // lead loss. Lead loss is when the CRM write fails. 200 = leads are landing, 503 = not.
+  // Public, so it carries counters and timestamps only — no contact details, no error text.
+  app.get("/api/health/leads", async (_req, res) => {
+    const pool = getCrmUnsubPool();
+    let crmReachable = false;
+    if (pool) {
+      try {
+        await Promise.race([
+          pool.query("SELECT 1 FROM leads LIMIT 1"),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000)),
+        ]);
+        crmReachable = true;
+      } catch { crmReachable = false; }
+    }
+    // Reachable but the last real write failed (e.g. a schema change) still counts as down.
+    const leadsKept = !!pool && crmReachable && leadWriteStatus.crm.failuresSinceLastOk === 0;
+    res.status(leadsKept ? 200 : 503).json({
+      leadsKept,
+      crm: { configured: !!pool, reachable: crmReachable, ...leadWriteStatus.crm },
+      neon: { ...leadWriteStatus.neon },
+      checkedAt: new Date().toISOString(),
+    });
   });
 
   // /api/leads-log removed 2026-08-13. It served the in-process capturedLeads

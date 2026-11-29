@@ -16,12 +16,44 @@
 //   if (lp.failing) failures.push(lp.message);   // whatever the script calls its list
 //   else checks.push(lp.message);
 
-const URL = process.env.LEAD_HEALTH_URL || "http://127.0.0.1:5000/api/health/leads";
+import { readFileSync } from "node:fs";
+
+// Find the port the app listens on the same way the app does (server/app.ts):
+// PORT, else 5000. Production sets PORT=3000 in the site's .env, which pm2 loads
+// for the app; the health-check cron also sources it, but read it here too so a
+// caller that didn't still probes the right port. LEAD_HEALTH_URL overrides it all.
+function sitePort() {
+  if (process.env.PORT) return process.env.PORT;
+  try {
+    const env = readFileSync(new globalThis.URL("../.env", import.meta.url), "utf8");
+    const m = env.match(/^\s*PORT\s*=\s*['"]?(\d+)['"]?\s*$/m);
+    if (m) return m[1];
+  } catch { /* no .env next to the site: fall through */ }
+  return "5000";
+}
+
+const URL = process.env.LEAD_HEALTH_URL
+  || `http://127.0.0.1:${sitePort()}/api/health/leads`;
 
 export async function checkLeadPath({ neonError = null } = {}) {
   let body = null;
   try {
-    const res = await fetch(URL, { signal: AbortSignal.timeout(10000) });
+    const res = await fetch(URL, {
+      // In production the app 301s any request that doesn't look like HTTPS
+      // (server/app.ts). Caddy normally sets this header; a local call has to set it.
+      headers: { "X-Forwarded-Proto": "https" },
+      // A redirect here means the header was not honoured; report that plainly
+      // instead of following it to https://127.0.0.1 and failing on TLS.
+      redirect: "manual",
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`got HTTP ${res.status} redirect to ${res.headers.get("location")}`);
+    }
+    // 200 and 503 both carry the JSON state; anything else is not this endpoint.
+    if (!(res.headers.get("content-type") || "").includes("application/json")) {
+      throw new Error(`got HTTP ${res.status} ${res.headers.get("content-type") || "no content-type"}, not the health JSON (old build still running?)`);
+    }
     body = await res.json();
   } catch (e) {
     return {

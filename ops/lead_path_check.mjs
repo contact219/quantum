@@ -1,0 +1,57 @@
+// Lead-path check for /var/www/quantumsurety/health-check.mjs.
+//
+// WHY. The old "DATABASE UNREACHABLE" check said "Leads are being accepted and thrown
+// away" whenever Neon failed. That stopped being true on 2026-08-13, when the CRM became
+// the primary lead store, so a Neon quota/outage alert was reporting lead loss that was
+// not happening, and would read exactly the same on a day when it really was.
+//
+// This asks the site itself (GET /api/health/leads) and reports the two cases apart:
+//   - CRM write failing  -> leads ARE being lost   (urgent)
+//   - only Neon failing  -> leads are kept in the CRM; quotes fall back to the CRM;
+//                           admin pages, logins and applications are down (degraded)
+//
+// Usage inside health-check.mjs, replacing the old Neon check's message:
+//   import { checkLeadPath } from "./ops/lead_path_check.mjs";
+//   const lp = await checkLeadPath();
+//   if (lp.failing) failures.push(lp.message);   // whatever the script calls its list
+//   else checks.push(lp.message);
+
+const URL = process.env.LEAD_HEALTH_URL || "http://127.0.0.1:5000/api/health/leads";
+
+export async function checkLeadPath({ neonError = null } = {}) {
+  let body = null;
+  try {
+    const res = await fetch(URL, { signal: AbortSignal.timeout(10000) });
+    body = await res.json();
+  } catch (e) {
+    return {
+      failing: true,
+      message: `! LEAD PATH UNKNOWN: could not read ${URL} (${e.message}). The site may be down; check pm2 logs quantumsurety.`,
+    };
+  }
+
+  if (!body.leadsKept) {
+    const why = !body.crm?.configured
+      ? "CRM_UNSUB_DB_URL is not set on the site"
+      : !body.crm?.reachable
+        ? "the CRM database is unreachable"
+        : `the last ${body.crm.failuresSinceLastOk} CRM lead write(s) failed (last failure ${body.crm.lastFailAt})`;
+    return {
+      failing: true,
+      message: `! LEADS ARE BEING LOST: ${why}. Form submissions get a 200 but are not stored anywhere a person works them. Check "[lead->CRM] WRITE FAILED" in pm2 logs quantumsurety.`,
+    };
+  }
+
+  const neonDown = neonError || (body.neon?.failuresSinceLastOk ?? 0) > 0;
+  if (neonDown) {
+    return {
+      failing: true,
+      message:
+        `! SITE DATABASE (Neon) DOWN${neonError ? `: ${neonError}` : ""}. ` +
+        `Leads and quote requests are still being saved to the CRM (last CRM write ${body.crm.lastOkAt ?? "none since restart"}), ` +
+        `but admin pages, logins, applications and the Neon->CRM sync are down until Neon is restored.`,
+    };
+  }
+
+  return { failing: false, message: `- lead path OK (CRM reachable, last CRM write ${body.crm.lastOkAt ?? "none since restart"})` };
+}

@@ -58,7 +58,10 @@ export async function checkLeadPath({ neonError = null } = {}) {
   } catch (e) {
     return {
       failing: true,
-      message: `! LEAD PATH UNKNOWN: could not read ${URL} (${e.message}). The site may be down; check pm2 logs quantumsurety.`,
+      // Keep the caller's Neon error: it is the only other evidence in this alert, and
+      // dropping it made a Neon outage vanish whenever the site was briefly unreachable.
+      message: `! LEAD PATH UNKNOWN: could not read ${URL} (${e.message}). The site may be down; check pm2 logs quantumsurety.`
+        + (neonError ? ` Separately, the site database (Neon) is down: ${neonError}` : ""),
     };
   }
 

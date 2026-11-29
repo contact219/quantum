@@ -30,19 +30,34 @@ export async function checkLeadPath({ neonError = null } = {}) {
     };
   }
 
-  if (!body.leadsKept) {
-    const why = !body.crm?.configured
-      ? "CRM_UNSUB_DB_URL is not set on the site"
-      : !body.crm?.reachable
-        ? "the CRM database is unreachable"
+  const crmWhy = !body.crm?.configured
+    ? "CRM_UNSUB_DB_URL is not set on the site"
+    : !body.crm?.reachable
+      ? "the CRM database is unreachable"
+      : body.crm?.insertable === false
+        ? "the site's CRM database user has no INSERT permission on leads"
         : `the last ${body.crm.failuresSinceLastOk} CRM lead write(s) failed (last failure ${body.crm.lastFailAt})`;
+
+  // Older deploys have no `state`; fall back to leadsKept.
+  const state = body.state ?? (body.leadsKept ? "ok" : "lost");
+
+  if (state === "lost") {
     return {
       failing: true,
-      message: `! LEADS ARE BEING LOST: ${why}. Form submissions get a 200 but are not stored anywhere a person works them. Check "[lead->CRM] WRITE FAILED" in pm2 logs quantumsurety.`,
+      message: `! LEADS ARE BEING LOST: ${crmWhy}, and ${body.neon?.lastFailAt ? "the Neon backup write is failing too" : "no lead has reached the Neon backup since the site restarted, so it cannot be counted on"}. Form submissions get a 200 but may not be stored anywhere. Check "[lead->CRM] WRITE FAILED" in pm2 logs quantumsurety.`,
     };
   }
 
-  const neonDown = neonError || (body.neon?.failuresSinceLastOk ?? 0) > 0;
+  if (state === "pending_sync") {
+    return {
+      failing: true,
+      message: `! CRM NOT TAKING LEADS: ${crmWhy}. Leads are still being saved to Neon (last ${body.neon?.lastOkAt}), and the hourly sync_neon_leads.py on the CRM VPS should copy them over, so they are recoverable as long as that sync is running. Fix the CRM write; check "[lead->CRM] WRITE FAILED" in pm2 logs quantumsurety.`,
+    };
+  }
+
+  const neonDown = neonError
+    || (body.neon?.failuresSinceLastOk ?? 0) > 0
+    || (body.neonQuotes?.failuresSinceLastOk ?? 0) > 0;
   if (neonDown) {
     return {
       failing: true,

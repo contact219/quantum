@@ -156,10 +156,22 @@ export async function sendBondRequestNotification(data: {
   contactEmail?: string;
   applicationNumber?: string;
   quoteId?: string;
+  /** Shown as a red banner above the table, e.g. when the request could not be saved. */
+  warning?: string;
+  /** Extra label/value rows. Values are HTML-escaped; empty values are skipped. */
+  details?: Record<string, string | number | null | undefined>;
 }): Promise<boolean> {
+  const esc = (v: unknown) => String(v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const detailRows = Object.entries(data.details ?? {})
+    .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
+    .map(([k, v]) => `<tr><td style="padding:8px;border:1px solid #e5e7eb;color:#6b7280;">${esc(k)}</td>
+            <td style="padding:8px;border:1px solid #e5e7eb;">${esc(v)}</td></tr>`)
+    .join("");
   const html = `
     <div style="font-family:sans-serif;max-width:600px;margin:0 auto;">
       <h2 style="color:#4f46e5;">New Bond Request Submitted</h2>
+      ${data.warning ? `<p style="background:#fee2e2;color:#991b1b;padding:12px;border-radius:6px;font-weight:600;">${esc(data.warning)}</p>` : ""}
       <table style="border-collapse:collapse;width:100%;">
         <tr><td style="padding:8px;border:1px solid #e5e7eb;color:#6b7280;">Applicant</td>
             <td style="padding:8px;border:1px solid #e5e7eb;"><strong>${data.applicantName}</strong></td></tr>
@@ -173,6 +185,9 @@ export async function sendBondRequestNotification(data: {
             <td style="padding:8px;border:1px solid #e5e7eb;">${data.contactEmail}</td></tr>` : ""}
         ${data.applicationNumber ? `<tr><td style="padding:8px;border:1px solid #e5e7eb;color:#6b7280;">Application #</td>
             <td style="padding:8px;border:1px solid #e5e7eb;">${data.applicationNumber}</td></tr>` : ""}
+        ${data.quoteId ? `<tr><td style="padding:8px;border:1px solid #e5e7eb;color:#6b7280;">Quote ID</td>
+            <td style="padding:8px;border:1px solid #e5e7eb;">${esc(data.quoteId)}</td></tr>` : ""}
+        ${detailRows}
         <tr><td style="padding:8px;border:1px solid #e5e7eb;color:#6b7280;">Submitted</td>
             <td style="padding:8px;border:1px solid #e5e7eb;">${new Date().toLocaleString("en-US", { timeZone: "America/Chicago" })} CT</td></tr>
       </table>

@@ -634,14 +634,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
 
     // Notify administrator of new bond request submission. Sent even when both writes
-    // failed: in that case this email is the only record of the request.
+    // failed: in that case this email is the only record of the request, so it carries
+    // every field the customer submitted.
     sendBondRequestNotification({
       applicantName: validatedData.contactName,
       companyName: validatedData.businessName,
       bondType: validatedData.bondType,
       contractValue: validatedData.contractValue,
       contactEmail: validatedData.contactEmail,
-      quoteId: quote?.id ?? "NOT SAVED — site database and CRM both unavailable",
+      quoteId: quote?.quoteNumber || quote?.id,
+      warning: quote ? undefined
+        : "NOT SAVED: the site database and the CRM were both unavailable. This email is the only record of this request. The customer was asked to retry or call.",
+      details: {
+        "Phone": validatedData.contactPhone,
+        "Project": validatedData.projectName,
+        "Project State": validatedData.projectState,
+        "Business Type": validatedData.businessType,
+        "Years in Business": validatedData.yearsInBusiness,
+        "Annual Revenue": validatedData.annualRevenue,
+        "Credit Score": validatedData.creditScore,
+      },
     }).catch((err) => console.error("[Email] Bond request notification failed:", err));
 
     if (!quote) {
@@ -964,27 +976,39 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Lead-path health, for health-check.mjs. Answers the question the alert email has to
-  // get right: are leads being KEPT? The CRM is the primary lead store, so a Neon outage
-  // alone is degraded (quotes fall back to the CRM, admin pages and logins fail) but not
-  // lead loss. Lead loss is when the CRM write fails. 200 = leads are landing, 503 = not.
+  // get right: are leads being KEPT? The CRM is the primary lead store; Neon is the
+  // secondary write, and sync_neon_leads.py copies Neon leads into the CRM hourly.
+  //   state "ok"           CRM reachable and insertable, no failed write since the last good one -> 200
+  //   state "pending_sync" CRM writes failing, but the Neon copies are landing, so the hourly
+  //                        sync can still recover them (only while that sync job runs)         -> 503
+  //   state "lost"         neither store is taking leads                                        -> 503
+  // `leadsKept` is true for "ok" and "pending_sync".
   // Public, so it carries counters and timestamps only — no contact details, no error text.
   app.get("/api/health/leads", async (_req, res) => {
     const pool = getCrmUnsubPool();
     let crmReachable = false;
+    let crmInsertable = false;
     if (pool) {
       try {
-        await Promise.race([
-          pool.query("SELECT 1 FROM leads LIMIT 1"),
+        // Checks the INSERT grant, not just reachability: right after a restart there is
+        // no write history yet, and a role that can read leads but not insert them would
+        // otherwise look healthy until a real customer's lead failed.
+        const r: any = await Promise.race([
+          pool.query("SELECT has_table_privilege(current_user, 'leads', 'INSERT') AS ok"),
           new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000)),
         ]);
         crmReachable = true;
+        crmInsertable = r?.rows?.[0]?.ok === true;
       } catch { crmReachable = false; }
     }
     // Reachable but the last real write failed (e.g. a schema change) still counts as down.
-    const leadsKept = !!pool && crmReachable && leadWriteStatus.crm.failuresSinceLastOk === 0;
-    res.status(leadsKept ? 200 : 503).json({
-      leadsKept,
-      crm: { configured: !!pool, reachable: crmReachable, ...leadWriteStatus.crm },
+    const crmOk = !!pool && crmReachable && crmInsertable && leadWriteStatus.crm.failuresSinceLastOk === 0;
+    const neonCatching = leadWriteStatus.neon.lastOkAt !== null && leadWriteStatus.neon.failuresSinceLastOk === 0;
+    const state = crmOk ? "ok" : neonCatching ? "pending_sync" : "lost";
+    res.status(state === "ok" ? 200 : 503).json({
+      state,
+      leadsKept: state !== "lost",
+      crm: { configured: !!pool, reachable: crmReachable, insertable: crmInsertable, ...leadWriteStatus.crm },
       neon: { ...leadWriteStatus.neon },
       checkedAt: new Date().toISOString(),
     });

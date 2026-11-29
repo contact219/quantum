@@ -55,7 +55,9 @@ export async function checkLeadPath({ neonError = null } = {}) {
     };
   }
 
-  const neonDown = neonError || (body.neon?.failuresSinceLastOk ?? 0) > 0;
+  const neonDown = neonError
+    || (body.neon?.failuresSinceLastOk ?? 0) > 0
+    || (body.neonQuotes?.failuresSinceLastOk ?? 0) > 0;
   if (neonDown) {
     return {
       failing: true,

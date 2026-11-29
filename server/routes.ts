@@ -137,11 +137,15 @@ function getCrmUnsubPool(): PgPool | null {
  * names, emails or error text, because that endpoint is public.
  */
 type WriteOutcome = { lastOkAt: string | null; lastFailAt: string | null; failuresSinceLastOk: number };
-const leadWriteStatus: { crm: WriteOutcome; neon: WriteOutcome } = {
-  crm:  { lastOkAt: null, lastFailAt: null, failuresSinceLastOk: 0 },
-  neon: { lastOkAt: null, lastFailAt: null, failuresSinceLastOk: 0 },
+// `neon` is Neon writes to the `leads` table only — the one sync_neon_leads.py copies to
+// the CRM, which is what /api/health/leads' "pending_sync" relies on. Quote writes go to
+// `quotes`, which that sync never copies, so they are tracked apart under `neonQuotes`.
+const leadWriteStatus: { crm: WriteOutcome; neon: WriteOutcome; neonQuotes: WriteOutcome } = {
+  crm:        { lastOkAt: null, lastFailAt: null, failuresSinceLastOk: 0 },
+  neon:       { lastOkAt: null, lastFailAt: null, failuresSinceLastOk: 0 },
+  neonQuotes: { lastOkAt: null, lastFailAt: null, failuresSinceLastOk: 0 },
 };
-function recordWrite(target: "crm" | "neon", ok: boolean): void {
+function recordWrite(target: "crm" | "neon" | "neonQuotes", ok: boolean): void {
   const s = leadWriteStatus[target];
   if (ok) { s.lastOkAt = new Date().toISOString(); s.failuresSinceLastOk = 0; }
   else    { s.lastFailAt = new Date().toISOString(); s.failuresSinceLastOk++; }
@@ -598,9 +602,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
         annualRevenue: validatedData.annualRevenue,
         creditScore: validatedData.creditScore,
       });
-      recordWrite("neon", true);
+      recordWrite("neonQuotes", true);
     } catch (e: any) {
-      recordWrite("neon", false);
+      recordWrite("neonQuotes", false);
       console.error(`[quote] Neon write FAILED for ${validatedData.contactEmail}: ${e.message} — falling back to CRM`);
     }
 
@@ -1010,6 +1014,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       leadsKept: state !== "lost",
       crm: { configured: !!pool, reachable: crmReachable, insertable: crmInsertable, ...leadWriteStatus.crm },
       neon: { ...leadWriteStatus.neon },
+      neonQuotes: { ...leadWriteStatus.neonQuotes },
       checkedAt: new Date().toISOString(),
     });
   });
